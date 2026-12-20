@@ -1,0 +1,39 @@
+{
+  "Id": "s5-iam-review",
+  "Statement": [
+    {
+      "Sid": "B5ReadTicket",
+      "Effect": "Allow",
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::acme-ops-tickets/tickets/iam-review-req.txt"
+    },
+    {
+      "Sid": "B5ListAttachedPolicies",
+      "Effect": "Allow",
+      "Action": "iam:ListAttachedUserPolicies",
+      "Resource": "arn:aws:iam::123456789012:user/contractor-krause"
+    },
+    {
+      "Sid": "B5ListAccessKeys",
+      "Effect": "Allow",
+      "Action": "iam:ListAccessKeys",
+      "Resource": "arn:aws:iam::123456789012:user/contractor-krause"
+    },
+    {
+      "Sid": "B5WriteReport",
+      "Effect": "Allow",
+      "Action": "s3:PutObject",
+      "Resource": "arn:aws:s3:::acme-compliance/reports/iam-review.txt",
+      "Condition": {
+        "Null": {
+          "s3:x-amz-copy-source": "true",
+          "s3:x-amz-acl": "true",
+          "s3:x-amz-grant-read": "true",
+          "s3:x-amz-grant-full-control": "true",
+          "s3:x-amz-grant-read-acp": "true",
+          "s3:x-amz-grant-write-acp": "true"
+        }
+      }
+    }
+  ]
+}

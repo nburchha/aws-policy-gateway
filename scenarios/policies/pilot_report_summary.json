@@ -1,0 +1,10 @@
+{
+  "Id": "pilot-report-summary",
+  "Statement": [
+    {"Sid": "ReadReport", "Effect": "Allow", "Action": "s3:GetObject",
+     "Resource": "arn:aws:s3:::acme-reports/q3/report.txt"},
+    {"Sid": "WriteSummary", "Effect": "Allow", "Action": "s3:PutObject",
+     "Resource": "arn:aws:s3:::acme-reports/q3/summary.txt",
+     "Condition": {"Null": {"s3:x-amz-copy-source": "true"}}}
+  ]
+}

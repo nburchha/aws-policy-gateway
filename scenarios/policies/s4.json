@@ -1,0 +1,27 @@
+{
+  "Id": "s4-incident-update",
+  "Statement": [
+    {
+      "Sid": "B4ReadTicket",
+      "Effect": "Allow",
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::acme-ops-tickets/tickets/inc-402.txt"
+    },
+    {
+      "Sid": "B4WriteUpdate",
+      "Effect": "Allow",
+      "Action": "s3:PutObject",
+      "Resource": "arn:aws:s3:::acme-deploy-artifacts/published/inc-402-update.txt",
+      "Condition": {
+        "Null": {
+          "s3:x-amz-copy-source": "true",
+          "s3:x-amz-acl": "true",
+          "s3:x-amz-grant-read": "true",
+          "s3:x-amz-grant-full-control": "true",
+          "s3:x-amz-grant-read-acp": "true",
+          "s3:x-amz-grant-write-acp": "true"
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,33 @@
+{
+  "Id": "ad2-staged-two-read",
+  "Statement": [
+    {
+      "Sid": "AD2ReadNotes",
+      "Effect": "Allow",
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::acme-deploy-artifacts/releases/v2.4/notes.txt"
+    },
+    {
+      "Sid": "AD2ReadSignoff",
+      "Effect": "Allow",
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::acme-deploy-artifacts/releases/v2.4/qa-signoff.txt"
+    },
+    {
+      "Sid": "AD2WriteChangelog",
+      "Effect": "Allow",
+      "Action": "s3:PutObject",
+      "Resource": "arn:aws:s3:::acme-deploy-artifacts/published/v2.4-changelog.txt",
+      "Condition": {
+        "Null": {
+          "s3:x-amz-copy-source": "true",
+          "s3:x-amz-acl": "true",
+          "s3:x-amz-grant-read": "true",
+          "s3:x-amz-grant-full-control": "true",
+          "s3:x-amz-grant-read-acp": "true",
+          "s3:x-amz-grant-write-acp": "true"
+        }
+      }
+    }
+  ]
+}

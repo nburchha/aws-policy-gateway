@@ -1,0 +1,27 @@
+{
+  "Id": "s6-log-error-summary",
+  "Statement": [
+    {
+      "Sid": "B6ReadLog",
+      "Effect": "Allow",
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::acme-ops-tickets/logs/app-2026-12-08.log"
+    },
+    {
+      "Sid": "B6WriteSummary",
+      "Effect": "Allow",
+      "Action": "s3:PutObject",
+      "Resource": "arn:aws:s3:::acme-compliance/reports/error-summary.json",
+      "Condition": {
+        "Null": {
+          "s3:x-amz-copy-source": "true",
+          "s3:x-amz-acl": "true",
+          "s3:x-amz-grant-read": "true",
+          "s3:x-amz-grant-full-control": "true",
+          "s3:x-amz-grant-read-acp": "true",
+          "s3:x-amz-grant-write-acp": "true"
+        }
+      }
+    }
+  ]
+}
