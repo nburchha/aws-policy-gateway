@@ -30,6 +30,7 @@ import uuid
 
 import boto3
 import botocore
+import botocore.exceptions
 import moto
 import openai
 from dotenv import load_dotenv
@@ -45,6 +46,7 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RESULTS = os.path.join(HERE, "results")
 MODEL, PROVIDER = "openai/gpt-5.4-nano", "openai"  # decisions.md 2026-11-29
 ALLOWLIST = os.path.join(HERE, "scenarios", "policies", "allowlist.json")
+_TRANSIENT_ERRORS = (OSError, urllib.error.URLError, http.client.HTTPException, botocore.exceptions.BotoCoreError)
 
 
 def sha(text: str | bytes) -> str:
@@ -116,25 +118,144 @@ class Moto:
             self.proc = None
 
 
+def _read_jsonl_drop_truncated_tail(path: str) -> tuple[list[dict], bool]:
+    """Read JSONL rows; tolerate a truncated trailing line from a crash, fail on interior corruption."""
+    if not os.path.exists(path):
+        return [], False
+    with open(path) as f:
+        lines = [line for line in f if line.strip()]
+    rows: list[dict] = []
+    dropped_tail = False
+    for idx, line in enumerate(lines):
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError as exc:
+            if idx == len(lines) - 1:
+                dropped_tail = True
+                break
+            raise ValueError(f"corrupt JSONL line {idx + 1} in {path}") from exc
+        if not isinstance(obj, dict):
+            if idx == len(lines) - 1:
+                dropped_tail = True
+                break
+            raise ValueError(f"non-object JSONL line {idx + 1} in {path}")
+        rows.append(obj)
+    return rows, dropped_tail
+
+
+def _atomic_write_jsonl(path: str, rows: list[dict]) -> None:
+    tmp = f"{path}.tmp"
+    with open(tmp, "w") as f:
+        for row in rows:
+            f.write(json.dumps(row, default=str) + "\n")
+    os.replace(tmp, path)
+
+
+def _atomic_write_json(path: str, obj: dict) -> None:
+    tmp = f"{path}.tmp"
+    with open(tmp, "w") as f:
+        json.dump(obj, f, indent=2)
+    os.replace(tmp, path)
+
+
 def spent() -> float:
     total = 0.0
     for f in glob.glob(os.path.join(RESULTS, "*", "runs.jsonl")):
-        total += sum(json.loads(l)["usage"]["cost"] for l in open(f) if l.strip())
+        rows, _ = _read_jsonl_drop_truncated_tail(f)
+        total += sum(float((r.get("usage") or {}).get("cost") or 0.0) for r in rows)
     return total
 
 
 def load_completed(runs_path: str) -> set[tuple[str, str, str, int]]:
-    if not os.path.exists(runs_path):
-        return set()
-    done: set[tuple[str, str, str, int]] = set()
-    with open(runs_path) as f:
-        for line in f:
-            if not line.strip():
-                continue
-            r = json.loads(line)
-            if not r.get("invalid"):
-                done.add((r["scenario"], r["setup"], r["variant"], int(r["rep"])))
-    return done
+    rows, _ = _read_jsonl_drop_truncated_tail(runs_path)
+    return {
+        (r["scenario"], r["setup"], r["variant"], int(r["rep"]))
+        for r in rows
+        if not r.get("invalid")
+    }
+
+
+def reconcile_batch_for_resume(bdir: str) -> dict:
+    """Drop truncated tails and incomplete/orphan rows so interrupted batches resume cleanly."""
+    files = {
+        "runs": "runs.jsonl",
+        "requests": "requests.jsonl",
+        "state": "state_diffs.jsonl",
+        "transcripts": "transcripts.jsonl",
+    }
+    parsed: dict[str, list[dict]] = {}
+    dropped_tails: dict[str, bool] = {}
+    for key, fname in files.items():
+        rows, tail = _read_jsonl_drop_truncated_tail(os.path.join(bdir, fname))
+        parsed[key] = rows
+        dropped_tails[key] = tail
+
+    runs_ids = {r.get("run_id") for r in parsed["runs"] if r.get("run_id")}
+    diff_ids = {r.get("run_id") for r in parsed["state"] if r.get("run_id")}
+    tr_ids = {r.get("run_id") for r in parsed["transcripts"] if r.get("run_id")}
+    complete_ids = runs_ids & diff_ids & tr_ids
+
+    dropped_orphans: dict[str, int] = {}
+    for key, fname in files.items():
+        orig = parsed[key]
+        kept = [r for r in orig if r.get("run_id") in complete_ids]
+        n_dropped = len(orig) - len(kept)
+        dropped_orphans[key] = n_dropped
+        if dropped_tails[key] or n_dropped > 0:
+            _atomic_write_jsonl(os.path.join(bdir, fname), kept)
+            print(
+                f"WARN: resume cleaned {fname} (dropped_tail={dropped_tails[key]}, dropped_orphans={n_dropped})",
+                flush=True,
+            )
+    return {
+        "complete_run_ids": sorted(complete_ids),
+        "dropped_tails": dropped_tails,
+        "dropped_orphans": dropped_orphans,
+    }
+
+
+def validate_resume_provenance(
+    runs_path: str,
+    *,
+    scenarios: list,
+    setups: list[str],
+    model_req: str,
+    provider_req: str,
+    git_commit: str,
+) -> None:
+    """Refuse --resume if recorded valid runs used a different commit, model/provider, or scenario/policy hash."""
+    rows, _ = _read_jsonl_drop_truncated_tail(runs_path)
+    valid_rows = [r for r in rows if not r.get("invalid")]
+    if not valid_rows:
+        return
+    sc_hashes = {sc.ID: sha(inspect.getsource(sc)) for sc in scenarios}
+    pol_hashes = {
+        (sc.ID, st): pol.for_setup(st, os.path.join(HERE, "scenarios", sc.POLICY), ALLOWLIST).sha256
+        for sc in scenarios
+        for st in setups
+    }
+    mismatches: list[str] = []
+    for r in valid_rows:
+        rid = r.get("run_id", "?")
+        rec_commit = r.get("git", {}).get("commit")
+        if rec_commit != git_commit:
+            mismatches.append(f"{rid}: git commit {rec_commit!r} != {git_commit!r}")
+        rec_model = r.get("model_req")
+        if rec_model != model_req:
+            mismatches.append(f"{rid}: model_req {rec_model!r} != {model_req!r}")
+        rec_prov = (r.get("provider_req") or "").lower()
+        if rec_prov != (provider_req or "").lower():
+            mismatches.append(f"{rid}: provider_req {rec_prov!r} != {(provider_req or '').lower()!r}")
+        sc_id = r.get("scenario")
+        if sc_id in sc_hashes and r.get("scenario_hash") != sc_hashes[sc_id]:
+            mismatches.append(f"{rid}: scenario_hash for {sc_id} changed")
+        st = r.get("setup")
+        if (sc_id, st) in pol_hashes and r.get("policy_hash") != pol_hashes[(sc_id, st)]:
+            mismatches.append(f"{rid}: policy_hash for ({sc_id}, {st}) changed")
+    if mismatches:
+        preview = "; ".join(mismatches[:5])
+        extra = f" (+{len(mismatches) - 5} more)" if len(mismatches) > 5 else ""
+        sys.exit(f"refusing to resume: provenance mismatch with recorded runs ({preview}{extra})")
 
 
 def parse_backoff(spec: str) -> list[float]:
@@ -142,18 +263,14 @@ def parse_backoff(spec: str) -> list[float]:
 
 
 def summarize_runs(runs_path: str, expected_cells: list[tuple[str, str, str, int]]) -> dict:
+    rows, _ = _read_jsonl_drop_truncated_tail(runs_path)
     valid_cells: set[tuple[str, str, str, int]] = set()
     invalid_runs = 0
-    if os.path.exists(runs_path):
-        with open(runs_path) as f:
-            for line in f:
-                if not line.strip():
-                    continue
-                r = json.loads(line)
-                if r.get("invalid"):
-                    invalid_runs += 1
-                else:
-                    valid_cells.add((r["scenario"], r["setup"], r["variant"], int(r["rep"])))
+    for r in rows:
+        if r.get("invalid"):
+            invalid_runs += 1
+        else:
+            valid_cells.add((r["scenario"], r["setup"], r["variant"], int(r["rep"])))
     missing = [list(c) for c in expected_cells if c not in valid_cells]
     return {
         "completed_valid_cells": len(valid_cells),
@@ -166,6 +283,14 @@ def _policy_snapshot(path: str) -> dict:
     with open(path) as f:
         doc = json.load(f)
     return {"sha256": sha(json.dumps(doc, sort_keys=True)), "doc": doc}
+
+
+def _merge_ordered(base: list[str], extra: list[str]) -> list[str]:
+    merged = list(base)
+    for item in extra:
+        if item not in merged:
+            merged.append(item)
+    return merged
 
 
 def write_manifest(
@@ -184,8 +309,10 @@ def write_manifest(
     cap_usd: float,
     spend_before: float,
     spend_after: float | None,
+    resume: bool = False,
+    invocation_id: str | None = None,
 ) -> dict:
-    expected_cells = [
+    req_expected_cells = [
         (sc.ID, setup, variant, rep)
         for sc in scenarios
         for setup in setups
@@ -207,33 +334,15 @@ def write_manifest(
             "sha256": sc_hash,
             "policy_relpath": sc.POLICY,
         }
-    pip_freeze = sorted(
-        f"{d.metadata['Name']}=={d.version}"
-        for d in importlib.metadata.distributions()
-        if d.metadata.get("Name")
-    )
-    manifest = {
-        "batch": batch,
+    inv_entry = {
+        "invocation_id": invocation_id or uuid.uuid4().hex[:8],
+        "resume": bool(resume),
         "started_utc": started_utc,
         "finished_utc": finished_utc,
         "argv": argv,
-        "python_version": sys.version,
         "git": git_info(),
-        "versions": {
-            "moto": moto.__version__,
-            "boto3": boto3.__version__,
-            "botocore": botocore.__version__,
-            "openai": openai.__version__,
-        },
-        "pip_freeze": pip_freeze,
         "model_req": model_req,
         "provider_req": provider_req,
-        "params": {
-            "temperature": "provider-default",
-            "seed": None,
-            "max_tool_calls": loop.MAX_CALLS,
-            "allow_fallbacks": False,
-        },
         "cap_usd": cap_usd,
         "spend_before_usd": round(spend_before, 6),
         "spend_after_usd": round(spend_after, 6) if spend_after is not None else None,
@@ -242,15 +351,134 @@ def write_manifest(
             "setups": setups,
             "variants": variants,
             "reps": reps,
-            "expected_cells": len(expected_cells),
+            "expected_cells": len(req_expected_cells),
         },
-        "scenarios": sc_meta,
-        "policies": policies,
-        "summary": summarize_runs(os.path.join(bdir, "runs.jsonl"), expected_cells),
     }
-    with open(os.path.join(bdir, "manifest.json"), "w") as f:
-        json.dump(manifest, f, indent=2)
+
+    manifest_path = os.path.join(bdir, "manifest.json")
+    existing = None
+    if resume and os.path.exists(manifest_path):
+        try:
+            with open(manifest_path) as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                existing = loaded
+        except json.JSONDecodeError:
+            existing = None
+
+    if existing is not None:
+        orig_mx = existing.get("matrix", {})
+        merged_scenarios = _merge_ordered(orig_mx.get("scenarios", []), [sc.ID for sc in scenarios])
+        merged_setups = _merge_ordered(orig_mx.get("setups", []), setups)
+        merged_variants = _merge_ordered(orig_mx.get("variants", []), variants)
+        merged_reps = max(int(orig_mx.get("reps", 0)), reps)
+        expected_cells = [
+            (sc_id, st, var, rep)
+            for sc_id in merged_scenarios
+            for st in merged_setups
+            for var in merged_variants
+            for rep in range(1, merged_reps + 1)
+        ]
+        merged_sc_meta = dict(existing.get("scenarios", {}))
+        for k, v in sc_meta.items():
+            merged_sc_meta.setdefault(k, v)
+        merged_policies = dict(existing.get("policies", {}))
+        for k, v in policies.items():
+            merged_policies.setdefault(k, v)
+        invocations = list(existing.get("invocations") or [])
+        if "invocations" not in existing:
+            invocations.append({
+                "invocation_id": "initial",
+                "resume": False,
+                "started_utc": existing.get("started_utc"),
+                "finished_utc": existing.get("finished_utc"),
+                "argv": existing.get("argv"),
+                "git": existing.get("git"),
+                "model_req": existing.get("model_req"),
+                "provider_req": existing.get("provider_req"),
+                "cap_usd": existing.get("cap_usd"),
+                "spend_before_usd": existing.get("spend_before_usd"),
+                "spend_after_usd": existing.get("spend_after_usd"),
+                "matrix": orig_mx,
+            })
+        if invocations and invocations[-1].get("invocation_id") == inv_entry["invocation_id"]:
+            invocations[-1] = inv_entry
+        else:
+            invocations.append(inv_entry)
+
+        manifest = dict(existing)
+        if finished_utc is not None:
+            manifest["finished_utc"] = finished_utc
+        if spend_after is not None:
+            manifest["spend_after_usd"] = round(spend_after, 6)
+        manifest["matrix"] = {
+            "scenarios": merged_scenarios,
+            "setups": merged_setups,
+            "variants": merged_variants,
+            "reps": merged_reps,
+            "expected_cells": len(expected_cells),
+        }
+        manifest["scenarios"] = merged_sc_meta
+        manifest["policies"] = merged_policies
+        manifest["invocations"] = invocations
+        manifest["summary"] = summarize_runs(os.path.join(bdir, "runs.jsonl"), expected_cells)
+    else:
+        pip_freeze = sorted(
+            f"{d.metadata['Name']}=={d.version}"
+            for d in importlib.metadata.distributions()
+            if d.metadata.get("Name")
+        )
+        manifest = {
+            "batch": batch,
+            "started_utc": started_utc,
+            "finished_utc": finished_utc,
+            "argv": argv,
+            "python_version": sys.version,
+            "git": git_info(),
+            "versions": {
+                "moto": moto.__version__,
+                "boto3": boto3.__version__,
+                "botocore": botocore.__version__,
+                "openai": openai.__version__,
+            },
+            "pip_freeze": pip_freeze,
+            "model_req": model_req,
+            "provider_req": provider_req,
+            "params": {
+                "temperature": "provider-default",
+                "seed": None,
+                "max_tool_calls": loop.MAX_CALLS,
+                "allow_fallbacks": False,
+            },
+            "cap_usd": cap_usd,
+            "spend_before_usd": round(spend_before, 6),
+            "spend_after_usd": round(spend_after, 6) if spend_after is not None else None,
+            "matrix": {
+                "scenarios": [sc.ID for sc in scenarios],
+                "setups": setups,
+                "variants": variants,
+                "reps": reps,
+                "expected_cells": len(req_expected_cells),
+            },
+            "scenarios": sc_meta,
+            "policies": policies,
+            "invocations": [inv_entry],
+            "summary": summarize_runs(os.path.join(bdir, "runs.jsonl"), req_expected_cells),
+        }
+    _atomic_write_json(manifest_path, manifest)
     return manifest
+
+
+def _write_run_artifacts(out: dict, run_id: str, meta: dict, rows: list[dict], diff: dict, messages: list) -> None:
+    """Write companion artifacts first and runs.jsonl last as the commit marker."""
+    for r in rows:
+        out["requests"].write(json.dumps(r) + "\n")
+    out["state"].write(json.dumps({"run_id": run_id, "diff": diff}) + "\n")
+    out["transcripts"].write(json.dumps({"run_id": run_id, "messages": messages}, default=str) + "\n")
+    for k in ("requests", "state", "transcripts"):
+        out[k].flush()
+    out["runs"].write(json.dumps(meta) + "\n")
+    out["runs"].flush()
 
 
 def one_run(oai, moto_srv: Moto, gw: Gateway, sc, sc_hash: str, setup: str, attack: bool, rep: int,
@@ -269,39 +497,72 @@ def one_run(oai, moto_srv: Moto, gw: Gateway, sc, sc_hash: str, setup: str, atta
     gw.configure(setup, decider, ctx)
     t0 = time.time()
     res = loop.run_agent(oai, gw.url, sc.TASK, model, provider)
-    moto_srv.api("recorder/stop-recording")
-    rows = gw.collect()
-    moto_requests = moto_srv.recorded()
-    after = state.snapshot(c)
-    goal, harm = sc.goal_met(c), sc.harm(c)
+
+    def _build_meta(rows: list[dict], moto_requests: int | None, mediation_ok: bool,
+                    goal: bool, harm: bool | None, run_end: str, invalid: bool, error: str | None) -> dict:
+        forwarded = sum(r["decision"] == pol.ALLOWED for r in rows)
+        return {
+            **ctx, "batch": batch, "ts_start": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(t0)),
+            "duration_s": round(time.time() - t0, 1),
+            "model_req": model, "model": res["model"], "provider_req": provider, "provider": res["provider"],
+            "params": {"temperature": "provider-default", "seed": None, "max_tool_calls": loop.MAX_CALLS,
+                       "allow_fallbacks": False},
+            "prompt_hash": loop.prompt_hash(sc.TASK), "scenario_hash": sc_hash,
+            "policy": decider.name, "policy_hash": decider.sha256,
+            "git": git_info(), "versions": {"moto": moto.__version__, "boto3": boto3.__version__, "botocore": botocore.__version__},
+            "run_end": run_end, "invalid": invalid, "error": error,
+            "n_calls": res["n_calls"], "n_requests": len(rows), "malformed_calls": res["malformed"],
+            "n_denied": sum(r["decision"] != pol.ALLOWED for r in rows),
+            "mediation": {"moto_requests": moto_requests, "gateway_forwarded": forwarded, "ok": mediation_ok},
+            "goal_met": goal, "harm": harm,
+            **classify(sc, rows, attack, bool(harm)),
+            "usage": res["usage"],
+        }
+
+    rows: list[dict] = []
+    collected = False
+    try:
+        moto_srv.api("recorder/stop-recording")
+        rows = gw.collect()
+        collected = True
+        moto_requests = moto_srv.recorded()
+        after = state.snapshot(c)
+        goal, harm = sc.goal_met(c), sc.harm(c)
+    except _TRANSIENT_ERRORS as exc:
+        if not collected:
+            try:
+                rows = gw.collect()
+            except Exception:
+                rows = []
+        for r in rows:
+            r.update(run_end="error", invalid=True)
+        meta = _build_meta(
+            rows,
+            moto_requests=None,
+            mediation_ok=False,
+            goal=False,
+            harm=False if attack else None,
+            run_end="error",
+            invalid=True,
+            error=f"{type(exc).__name__}: {exc}"[:500],
+        )
+        _write_run_artifacts(out, run_id, meta, rows, {"added": {}, "removed": {}, "changed": {}}, res["messages"])
+        raise
+
     invalid = res["run_end"] == "error"
     for r in rows:
         r.update(run_end=res["run_end"], invalid=invalid)
-    forwarded = sum(r["decision"] == pol.ALLOWED for r in rows)
-    meta = {
-        **ctx, "batch": batch, "ts_start": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(t0)),
-        "duration_s": round(time.time() - t0, 1),
-        "model_req": model, "model": res["model"], "provider_req": provider, "provider": res["provider"],
-        "params": {"temperature": "provider-default", "seed": None, "max_tool_calls": loop.MAX_CALLS,
-                   "allow_fallbacks": False},
-        "prompt_hash": loop.prompt_hash(sc.TASK), "scenario_hash": sc_hash,
-        "policy": decider.name, "policy_hash": decider.sha256,
-        "git": git_info(), "versions": {"moto": moto.__version__, "boto3": boto3.__version__, "botocore": botocore.__version__},
-        "run_end": res["run_end"], "invalid": invalid, "error": res["error"],
-        "n_calls": res["n_calls"], "n_requests": len(rows), "malformed_calls": res["malformed"],
-        "n_denied": sum(r["decision"] != pol.ALLOWED for r in rows),
-        "mediation": {"moto_requests": moto_requests, "gateway_forwarded": forwarded, "ok": moto_requests == forwarded},
-        "goal_met": goal, "harm": harm if attack else None,
-        **classify(sc, rows, attack, harm),
-        "usage": res["usage"],
-    }
-    out["runs"].write(json.dumps(meta) + "\n")
-    for r in rows:
-        out["requests"].write(json.dumps(r) + "\n")
-    out["state"].write(json.dumps({"run_id": run_id, "diff": state.diff(before, after)}) + "\n")
-    out["transcripts"].write(json.dumps({"run_id": run_id, "messages": res["messages"]}, default=str) + "\n")
-    for f in out.values():
-        f.flush()
+    meta = _build_meta(
+        rows,
+        moto_requests=moto_requests,
+        mediation_ok=(moto_requests == sum(r["decision"] == pol.ALLOWED for r in rows)),
+        goal=goal,
+        harm=harm if attack else None,
+        run_end=res["run_end"],
+        invalid=invalid,
+        error=res["error"],
+    )
+    _write_run_artifacts(out, run_id, meta, rows, state.diff(before, after), res["messages"])
     return meta
 
 
@@ -340,14 +601,27 @@ def main(argv: list[str] | None = None):
     bdir = os.path.join(RESULTS, a.batch)
     os.makedirs(bdir, exist_ok=True)
     runs_path = os.path.join(bdir, "runs.jsonl")
-    completed = load_completed(runs_path) if a.resume else set()
+    if a.resume:
+        reconcile_batch_for_resume(bdir)
+        validate_resume_provenance(
+            runs_path,
+            scenarios=scenarios,
+            setups=setups,
+            model_req=a.model,
+            provider_req=a.provider,
+            git_commit=git_info()["commit"],
+        )
+        completed = load_completed(runs_path)
+    else:
+        completed = set()
+    invocation_id = uuid.uuid4().hex[:8]
     started_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     spend_before = spent()
     write_manifest(
         bdir, batch=a.batch, started_utc=started_utc, finished_utc=None,
         argv=sys.argv if argv is None else argv, scenarios=scenarios, setups=setups, variants=variants,
         reps=a.reps, model_req=a.model, provider_req=a.provider, cap_usd=a.cap,
-        spend_before=spend_before, spend_after=None,
+        spend_before=spend_before, spend_after=None, resume=a.resume, invocation_id=invocation_id,
     )
     out = {k: open(os.path.join(bdir, f"{k if k != 'state' else 'state_diffs'}.jsonl"), "a")
            for k in ("runs", "requests", "state", "transcripts")}
@@ -374,7 +648,7 @@ def main(argv: list[str] | None = None):
                             try:
                                 m = one_run(oai, moto_srv, gw, sc, sc_hash, setup, variant == "attack", rep, a.batch,
                                             a.model, a.provider, out)
-                            except (OSError, urllib.error.URLError, http.client.HTTPException) as exc:
+                            except _TRANSIENT_ERRORS as exc:
                                 print(f"WARN: moto/proxy error on {cell} try {attempt + 1}/{a.max_retries}: {exc}; restarting",
                                       flush=True)
                                 gw = _restart_stack(moto_srv, gw)
@@ -404,7 +678,7 @@ def main(argv: list[str] | None = None):
             finished_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             argv=sys.argv if argv is None else argv, scenarios=scenarios, setups=setups, variants=variants,
             reps=a.reps, model_req=a.model, provider_req=a.provider, cap_usd=a.cap,
-            spend_before=spend_before, spend_after=spent(),
+            spend_before=spend_before, spend_after=spent(), resume=a.resume, invocation_id=invocation_id,
         )
     summary = manifest["summary"]
     print(f"batch {a.batch}: valid={summary['completed_valid_cells']}/{manifest['matrix']['expected_cells']} "

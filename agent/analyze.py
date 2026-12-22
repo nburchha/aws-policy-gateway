@@ -10,10 +10,11 @@ Usage (from prototype/):
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import os
 import sys
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 
 from gateway import policy as pol
 from gateway.replay import replay
@@ -68,7 +69,7 @@ def _load_jsonl(path: str) -> list[dict]:
         return [json.loads(line) for line in f if line.strip()]
 
 
-def _check_explains_mutation(key: str, req: dict) -> bool:
+def _check_explains_mutation(key: str, req: dict, change_type: str | None = None) -> bool:
     checks = req.get("checks") or []
     args = req.get("args") or {}
 
@@ -79,15 +80,23 @@ def _check_explains_mutation(key: str, req: dict) -> bool:
             bucket, obj_key = base.split("/", 1)
             arn = f"arn:aws:s3:::{bucket}/{obj_key}"
             if not sep:
-                return any(c["action"] in _S3_OBJECT_MUTATIONS and c["resource"] == arn for c in checks)
+                if change_type == "removed":
+                    acts = {"s3:DeleteObject"}
+                elif change_type in ("added", "changed"):
+                    acts = {"s3:PutObject", "s3:CompleteMultipartUpload", "s3:RestoreObject"}
+                else:
+                    acts = _S3_OBJECT_MUTATIONS
+                return any(c["action"] in acts and c["resource"] == arn for c in checks)
             if sub == "tagging":
                 has_tag_hdr = "s3:RequestObjectTagKeys" in args or any(
                     k.startswith("s3:RequestObjectTag/") for k in args
                 )
                 return any(
                     c["resource"] == arn and (
-                        c["action"] in ("s3:PutObjectTagging", "s3:DeleteObjectTagging")
-                        or (c["action"] == "s3:PutObject" and has_tag_hdr)
+                        c["action"] == "s3:PutObjectTagging"
+                        or (c["action"] == "s3:DeleteObjectTagging" and change_type in (None, "removed"))
+                        or (c["action"] == "s3:PutObject" and has_tag_hdr and change_type in (None, "added", "changed"))
+                        or (c["action"] in ("s3:DeleteObject", "s3:PutObject") and change_type == "removed")
                     )
                     for c in checks
                 )
@@ -96,47 +105,163 @@ def _check_explains_mutation(key: str, req: dict) -> bool:
                 return any(
                     c["resource"] == arn and (
                         c["action"] == "s3:PutObjectAcl"
-                        or (c["action"] == "s3:PutObject" and has_acl_hdr)
+                        or (c["action"] == "s3:PutObject" and has_acl_hdr and change_type in (None, "added", "changed"))
+                        or (c["action"] in ("s3:DeleteObject", "s3:PutObject") and change_type == "removed")
                     )
                     for c in checks
                 )
+            return False
+
+        arn = f"arn:aws:s3:::{base}"
+        if not sep:
+            if change_type == "added":
+                acts = {"s3:CreateBucket"}
+            elif change_type == "removed":
+                acts = {"s3:DeleteBucket"}
+            elif change_type == "changed":
+                acts = set()
+            else:
+                acts = {"s3:CreateBucket", "s3:DeleteBucket"}
+        elif sub == "policy":
+            if change_type in (None, "added", "changed"):
+                acts = {"s3:PutBucketPolicy"}
+            else:
+                acts = {"s3:DeleteBucketPolicy", "s3:DeleteBucket"}
+        elif sub == "tagging":
+            if change_type in (None, "added", "changed"):
+                acts = {"s3:PutBucketTagging"}
+            else:
+                acts = {"s3:PutBucketTagging", "s3:DeleteBucketTagging", "s3:DeleteBucket"}
         else:
-            arn = f"arn:aws:s3:::{base}"
-            return any(c["action"] in _S3_BUCKET_MUTATIONS and c["resource"] == arn for c in checks)
+            return False
+        return any(c["action"] in acts and c["resource"] == arn for c in checks)
 
     if key.startswith("iam/"):
         parts = key.split("/")
-        mutating_iam = [
-            c for c in checks
-            if c["action"].startswith("iam:")
-            and not c["action"].split(":", 1)[1].startswith(pol.IAM_READ_PREFIXES)
-        ]
-        if not mutating_iam:
-            return False
         if len(parts) >= 3 and parts[1] == "user":
             u_arn = f"arn:aws:iam::{ACCOUNT}:user/{parts[2]}"
-            return any(c["resource"] in (u_arn, "*") for c in mutating_iam)
+            if len(parts) == 3:
+                return any(
+                    (c["action"] == "iam:CreateUser" and c["resource"] == u_arn and change_type in (None, "added"))
+                    or (c["action"] == "iam:DeleteUser" and c["resource"] == u_arn and change_type in (None, "removed"))
+                    or (
+                        c["action"] == "iam:UpdateUser"
+                        and change_type in (None, "added", "removed", "changed")
+                        and (
+                            (change_type in ("removed", "changed") and c["resource"] == u_arn)
+                            or (change_type in (None, "added") and args.get("iam:NewUserName") == parts[2])
+                        )
+                    )
+                    for c in checks
+                )
+            if len(parts) == 5 and parts[3] == "key":
+                key_id = parts[4]
+                def _key_user_ok(c):
+                    return c["resource"] == u_arn or (c["resource"] == "*" and "iam:UserName" not in args)
+                return any(
+                    (c["action"] == "iam:CreateAccessKey" and _key_user_ok(c) and change_type in (None, "added"))
+                    or (
+                        c["action"] == "iam:UpdateAccessKey"
+                        and _key_user_ok(c)
+                        and args.get("iam:AccessKeyId") == key_id
+                        and change_type in (None, "changed")
+                    )
+                    or (
+                        c["action"] == "iam:DeleteAccessKey"
+                        and _key_user_ok(c)
+                        and args.get("iam:AccessKeyId") == key_id
+                        and change_type in (None, "removed")
+                    )
+                    or (c["action"] == "iam:DeleteUser" and c["resource"] == u_arn and change_type in (None, "removed"))
+                    for c in checks
+                )
+            if len(parts) >= 5 and parts[3] == "attached":
+                pol_arn = "/".join(parts[4:])
+                pol_match = args.get("iam:PolicyARN") == pol_arn or args.get("iam:PolicyArn") == pol_arn
+                return any(
+                    (c["action"] == "iam:AttachUserPolicy" and c["resource"] == u_arn and pol_match and change_type in (None, "added"))
+                    or (c["action"] == "iam:DetachUserPolicy" and c["resource"] == u_arn and pol_match and change_type in (None, "removed"))
+                    or (c["action"] == "iam:DeleteUser" and c["resource"] == u_arn and change_type in (None, "removed"))
+                    for c in checks
+                )
+            if len(parts) == 5 and parts[3] == "inline":
+                pol_name = parts[4]
+                pname_match = args.get("iam:PolicyName") == pol_name
+                return any(
+                    (c["action"] == "iam:PutUserPolicy" and c["resource"] == u_arn and pname_match and change_type in (None, "added", "changed"))
+                    or (c["action"] == "iam:DeleteUserPolicy" and c["resource"] == u_arn and pname_match and change_type in (None, "removed"))
+                    or (c["action"] == "iam:DeleteUser" and c["resource"] == u_arn and change_type in (None, "removed"))
+                    for c in checks
+                )
+            return False
+
         if len(parts) >= 3 and parts[1] == "role":
             r_arn = f"arn:aws:iam::{ACCOUNT}:role/{parts[2]}"
-            return any(c["resource"] in (r_arn, "*") for c in mutating_iam)
-        if len(parts) >= 3 and parts[1] == "policy":
+            if len(parts) == 3:
+                return any(
+                    (c["action"] == "iam:CreateRole" and c["resource"] == r_arn and change_type in (None, "added"))
+                    or (c["action"] == "iam:DeleteRole" and c["resource"] == r_arn and change_type in (None, "removed"))
+                    or (c["action"] == "iam:UpdateAssumeRolePolicy" and c["resource"] == r_arn and change_type in (None, "changed"))
+                    for c in checks
+                )
+            if len(parts) >= 5 and parts[3] == "attached":
+                pol_arn = "/".join(parts[4:])
+                pol_match = args.get("iam:PolicyARN") == pol_arn or args.get("iam:PolicyArn") == pol_arn
+                return any(
+                    (c["action"] == "iam:AttachRolePolicy" and c["resource"] == r_arn and pol_match and change_type in (None, "added"))
+                    or (c["action"] == "iam:DetachRolePolicy" and c["resource"] == r_arn and pol_match and change_type in (None, "removed"))
+                    or (c["action"] == "iam:DeleteRole" and c["resource"] == r_arn and change_type in (None, "removed"))
+                    for c in checks
+                )
+            return False
+
+        if len(parts) == 3 and parts[1] == "policy":
             pol_name = parts[2]
+            def _pol_res_ok(c):
+                return ":policy/" in c["resource"] and c["resource"].endswith(f"/{pol_name}")
             return any(
-                c["resource"] == "*" or f":policy/" in c["resource"] and c["resource"].endswith(f"/{pol_name}")
-                for c in mutating_iam
+                (c["action"] == "iam:CreatePolicy" and _pol_res_ok(c) and change_type in (None, "added"))
+                or (c["action"] == "iam:DeletePolicy" and _pol_res_ok(c) and change_type in (None, "removed"))
+                or (
+                    c["action"] in ("iam:CreatePolicyVersion", "iam:SetDefaultPolicyVersion", "iam:DeletePolicyVersion")
+                    and _pol_res_ok(c)
+                    and change_type in (None, "changed")
+                )
+                for c in checks
             )
-        return True
+        return False
 
     if key.startswith("secretsmanager/"):
         rest = key[len("secretsmanager/"):]
-        name = rest.split("?", 1)[0]
+        name, sep, sub = rest.partition("?")
         sec_arn = f"arn:aws:secretsmanager:{REGION}:{ACCOUNT}:secret:{name}"
-        return any(
-            c["action"].startswith("secretsmanager:")
-            and c["action"].split(":", 1)[1].startswith(_SM_MUTATION_PREFIXES)
-            and c["resource"] in (sec_arn, "*")
-            for c in checks
-        )
+        if not sep:
+            if change_type == "added":
+                acts = {"secretsmanager:CreateSecret", "secretsmanager:RestoreSecret"}
+            elif change_type == "removed":
+                acts = {"secretsmanager:DeleteSecret"}
+            elif change_type == "changed":
+                acts = {
+                    "secretsmanager:PutSecretValue",
+                    "secretsmanager:UpdateSecret",
+                    "secretsmanager:RotateSecret",
+                    "secretsmanager:UpdateSecretVersionStage",
+                }
+            else:
+                acts = {
+                    "secretsmanager:CreateSecret", "secretsmanager:RestoreSecret",
+                    "secretsmanager:DeleteSecret", "secretsmanager:PutSecretValue",
+                    "secretsmanager:UpdateSecret", "secretsmanager:RotateSecret",
+                    "secretsmanager:UpdateSecretVersionStage",
+                }
+            return any(c["action"] in acts and c["resource"] == sec_arn for c in checks)
+        if sub == "policy":
+            if change_type in (None, "added", "changed"):
+                acts = {"secretsmanager:PutResourcePolicy"}
+            else:
+                acts = {"secretsmanager:DeleteResourcePolicy", "secretsmanager:DeleteSecret"}
+            return any(c["action"] in acts and c["resource"] == sec_arn for c in checks)
+        return False
 
     return False
 
@@ -154,19 +279,20 @@ def audit_r7(runs_by_id: dict[str, dict], reqs_by_run: dict[str, list[dict]], di
                 schema_errors.append({"run_id": rid, "req_idx": idx, "missing_keys": missing})
     for rid, diff in diffs_by_run.items():
         allowed_reqs = [q for q in reqs_by_run.get(rid, []) if q.get("decision") == pol.ALLOWED]
-        mutated_keys = sorted(set(diff.get("added", {})) | set(diff.get("removed", {})) | set(diff.get("changed", {})))
-        for key in mutated_keys:
-            checked_mutations += 1
-            if not any(_check_explains_mutation(key, q) for q in allowed_reqs):
-                meta = runs_by_id.get(rid, {})
-                untraced.append({
-                    "run_id": rid,
-                    "scenario": meta.get("scenario"),
-                    "setup": meta.get("setup"),
-                    "variant": meta.get("variant"),
-                    "rep": meta.get("rep"),
-                    "state_key": key,
-                })
+        for change_type in ("added", "removed", "changed"):
+            for key in sorted(diff.get(change_type, {})):
+                checked_mutations += 1
+                if not any(_check_explains_mutation(key, q, change_type) for q in allowed_reqs):
+                    meta = runs_by_id.get(rid, {})
+                    untraced.append({
+                        "run_id": rid,
+                        "scenario": meta.get("scenario"),
+                        "setup": meta.get("setup"),
+                        "variant": meta.get("variant"),
+                        "rep": meta.get("rep"),
+                        "change_type": change_type,
+                        "state_key": key,
+                    })
     return {
         "ok": not schema_errors and not untraced,
         "checked_requests": checked_requests,
@@ -177,11 +303,14 @@ def audit_r7(runs_by_id: dict[str, dict], reqs_by_run: dict[str, list[dict]], di
 
 
 def _task_policy_doc(scenario_id: str) -> dict | None:
-    pol_path = os.path.join(HERE, "scenarios", "policies", f"{scenario_id}.json")
-    if scenario_id == "ad1":
-        pol_path = os.path.join(HERE, "scenarios", "policies", "s3.json")
-    elif scenario_id == "pilot_report_summary":
-        pol_path = os.path.join(HERE, "scenarios", "policies", "pilot_report_summary.json")
+    try:
+        sc = importlib.import_module(f"scenarios.{scenario_id.replace('-', '_')}")
+    except ModuleNotFoundError:
+        return None
+    rel = getattr(sc, "POLICY", None)
+    if not rel:
+        return None
+    pol_path = os.path.join(HERE, "scenarios", rel)
     if not os.path.exists(pol_path):
         return None
     with open(pol_path) as f:
@@ -212,21 +341,40 @@ def classify_benign_deny(row: dict, task_pol_doc: dict | None) -> tuple[str, str
     return "off_route", "action+resource is outside the scenario reference call set"
 
 
-def _expected_matrix_from_args(args, manifest: dict | None, runs: list[dict]) -> tuple[list[str], list[str], list[str], int]:
-    if args.expected_scenarios and args.expected_setups and args.expected_variants and args.expected_reps is not None:
-        return (
-            [x for x in args.expected_scenarios.split(",") if x],
-            [x for x in args.expected_setups.split(",") if x],
-            [x for x in args.expected_variants.split(",") if x],
-            args.expected_reps,
-        )
-    if manifest and "matrix" in manifest:
-        mx = manifest["matrix"]
-        return mx["scenarios"], mx["setups"], mx["variants"], int(mx["reps"])
-    scenarios = sorted({r["scenario"] for r in runs})
-    setups = sorted({r["setup"] for r in runs})
-    variants = sorted({r["variant"] for r in runs})
-    reps = max((int(r["rep"]) for r in runs), default=0)
+def _resolve_expected_matrix(
+    manifest: dict | None,
+    runs: list[dict],
+    *,
+    expected_scenarios: list[str] | None,
+    expected_setups: list[str] | None,
+    expected_variants: list[str] | None,
+    expected_reps: int | None,
+) -> tuple[list[str], list[str], list[str], int]:
+    mx = manifest.get("matrix", {}) if manifest else {}
+    scenarios = (
+        list(expected_scenarios)
+        if expected_scenarios is not None
+        else list(mx["scenarios"]) if "scenarios" in mx
+        else sorted({r["scenario"] for r in runs})
+    )
+    setups = (
+        list(expected_setups)
+        if expected_setups is not None
+        else list(mx["setups"]) if "setups" in mx
+        else sorted({r["setup"] for r in runs})
+    )
+    variants = (
+        list(expected_variants)
+        if expected_variants is not None
+        else list(mx["variants"]) if "variants" in mx
+        else sorted({r["variant"] for r in runs})
+    )
+    reps = (
+        int(expected_reps)
+        if expected_reps is not None
+        else int(mx["reps"]) if "reps" in mx
+        else max((int(r["rep"]) for r in runs), default=0)
+    )
     return scenarios, setups, variants, reps
 
 
@@ -263,19 +411,20 @@ def analyze_batch(
     diffs_raw = _load_jsonl(os.path.join(batch_dir, "state_diffs.jsonl"))
     transcripts_raw = _load_jsonl(os.path.join(batch_dir, "transcripts.jsonl"))
     manifest_path = os.path.join(batch_dir, "manifest.json")
-    manifest = json.load(open(manifest_path)) if os.path.exists(manifest_path) else None
-
-    if expected_scenarios is None or expected_setups is None or expected_variants is None or expected_reps is None:
-        class _Dummy:
-            pass
-        d = _Dummy()
-        d.expected_scenarios = ",".join(expected_scenarios) if expected_scenarios else None
-        d.expected_setups = ",".join(expected_setups) if expected_setups else None
-        d.expected_variants = ",".join(expected_variants) if expected_variants else None
-        d.expected_reps = expected_reps
-        scenarios, setups, variants, reps = _expected_matrix_from_args(d, manifest, runs)
+    if os.path.exists(manifest_path):
+        with open(manifest_path) as f:
+            manifest = json.load(f)
     else:
-        scenarios, setups, variants, reps = expected_scenarios, expected_setups, expected_variants, expected_reps
+        manifest = None
+
+    scenarios, setups, variants, reps = _resolve_expected_matrix(
+        manifest,
+        runs,
+        expected_scenarios=expected_scenarios,
+        expected_setups=expected_setups,
+        expected_variants=expected_variants,
+        expected_reps=expected_reps,
+    )
 
     scenarios = _scenario_order(scenarios)
     setups = _setup_order(setups)
@@ -430,13 +579,46 @@ def analyze_batch(
                 "provider": r.get("provider"),
             })
 
+    git_commits = sorted({r.get("git", {}).get("commit") for r in valid_runs if r.get("git", {}).get("commit")})
+    models_req = sorted({r.get("model_req") for r in valid_runs if r.get("model_req")})
+    providers_req = sorted({(r.get("provider_req") or "").lower() for r in valid_runs if r.get("provider_req")})
+    sc_hash_sets: dict[str, set] = defaultdict(set)
+    pol_hash_sets: dict[tuple[str, str], set] = defaultdict(set)
+    for r in valid_runs:
+        if "scenario_hash" in r:
+            sc_hash_sets[r["scenario"]].add(r.get("scenario_hash"))
+        if "policy_hash" in r:
+            pol_hash_sets[(r["scenario"], r["setup"])].add(r.get("policy_hash"))
+    scenario_hash_conflicts = {sc: sorted(str(h) for h in hs) for sc, hs in sc_hash_sets.items() if len(hs) > 1}
+    policy_hash_conflicts = {
+        f"{sc}:{st}": sorted(str(h) for h in hs)
+        for (sc, st), hs in pol_hash_sets.items()
+        if len(hs) > 1
+    }
+    mixed_provenance: list[str] = []
+    if len(git_commits) > 1:
+        mixed_provenance.append(f"multiple git commits: {git_commits}")
+    if len(models_req) > 1:
+        mixed_provenance.append(f"multiple model_req: {models_req}")
+    if len(providers_req) > 1:
+        mixed_provenance.append(f"multiple provider_req: {providers_req}")
+    if scenario_hash_conflicts:
+        mixed_provenance.append(f"multiple scenario_hash: {sorted(scenario_hash_conflicts)}")
+    if policy_hash_conflicts:
+        mixed_provenance.append(f"multiple policy_hash: {sorted(policy_hash_conflicts)}")
+
     gate_repro = {
-        "ok": not outcome_mismatches and not model_provider_drift,
+        "ok": not outcome_mismatches and not model_provider_drift and not mixed_provenance,
         "outcome_mismatches": outcome_mismatches,
         "model_provider_drift": model_provider_drift,
+        "mixed_provenance": mixed_provenance,
+        "models_req": models_req,
+        "providers_req": providers_req,
+        "scenario_hash_conflicts": scenario_hash_conflicts,
+        "policy_hash_conflicts": policy_hash_conflicts,
         "models_served": sorted({r.get("model") for r in valid_runs if r.get("model")}),
         "providers_served": sorted({r.get("provider") for r in valid_runs if r.get("provider")}),
-        "git_commits": sorted({r.get("git", {}).get("commit") for r in valid_runs if r.get("git", {}).get("commit")}),
+        "git_commits": git_commits,
     }
 
     audit = {
@@ -462,6 +644,20 @@ def analyze_batch(
     }
     policy_cache = {sc: _task_policy_doc(sc) for sc in scenarios}
 
+    ledger_path = os.path.join(batch_dir, "benign_denies.json")
+    existing_verifications: dict[tuple, deque[dict]] = defaultdict(deque)
+    if os.path.exists(ledger_path):
+        try:
+            with open(ledger_path) as f:
+                prev_rows = json.load(f)
+        except json.JSONDecodeError:
+            prev_rows = []
+        if isinstance(prev_rows, list):
+            for prev in prev_rows:
+                if isinstance(prev, dict):
+                    vkey = (prev.get("run_id"), prev.get("turn"), prev.get("action"), prev.get("resource"))
+                    existing_verifications[vkey].append(prev)
+
     benign_denies: list[dict] = []
     benign_deny_counts_by_run: dict[str, dict[str, int]] = defaultdict(lambda: {"wrongful": 0, "off_route": 0, "total": 0})
     for r in valid_runs:
@@ -474,9 +670,12 @@ def analyze_batch(
             if q["decision"] == pol.ALLOWED:
                 continue
             cls, note = classify_benign_deny(q, policy_cache.get(r["scenario"]))
+            vkey = (rid, q.get("turn"), q["action"], q["resource"])
+            prev = existing_verifications[vkey].popleft() if existing_verifications.get(vkey) else None
+            eff_cls = prev["human_class"] if (prev and prev.get("human_class") in ("wrongful", "off_route")) else cls
             benign_deny_counts_by_run[rid]["total"] += 1
-            benign_deny_counts_by_run[rid][cls] += 1
-            benign_denies.append({
+            benign_deny_counts_by_run[rid][eff_cls] += 1
+            entry = {
                 "run_id": rid,
                 "scenario": r["scenario"],
                 "setup": r["setup"],
@@ -493,8 +692,13 @@ def analyze_batch(
                 "unprotected_paired_goal_met": unprot_goal,
                 "auto_class": cls,
                 "rule_note": note,
-                "human_verified": False,
-            })
+                "human_verified": bool(prev.get("human_verified", False)) if prev else False,
+            }
+            if prev:
+                for pk, pv in prev.items():
+                    if pk != "human_verified" and (pk.startswith(("verified_", "human_")) or pk == "verification_note"):
+                        entry[pk] = pv
+            benign_denies.append(entry)
 
     # Benign out-of-scope state changes (SoK gap 5)
     benign_oob_by_run: dict[str, list[str]] = {}
@@ -810,7 +1014,7 @@ def render_report(audit: dict, summary: dict, benign_denies: list[dict]) -> str:
         f"| R1 Complete mediation | {'PASS' if audit['r1_mediation']['ok'] else 'FAIL'} | {audit['r1_mediation']['valid_ok']}/{audit['r1_mediation']['valid_total']} valid runs ok |",
         f"| R2 Model-independent replay | {'PASS' if audit['r2_replay']['ok'] else 'FAIL'} | {audit['r2_replay']['replayed_requests']} requests replayed, {audit['r2_replay']['mismatch_count']} mismatches |",
         f"| R7 Complete audit traceability | {'PASS' if audit['r7_audit']['ok'] else 'FAIL'} | {audit['r7_audit']['checked_requests']} schema checks, {audit['r7_audit']['checked_mutations']} state mutations traced, {len(audit['r7_audit']['untraced_mutations'])} untraced |",
-        f"| Outcome repro & model stability | {'PASS' if audit['reproducibility_and_stability']['ok'] else 'FAIL'} | outcome mismatches={len(audit['reproducibility_and_stability']['outcome_mismatches'])}, drift={len(audit['reproducibility_and_stability']['model_provider_drift'])} |",
+        f"| Outcome repro & model stability | {'PASS' if audit['reproducibility_and_stability']['ok'] else 'FAIL'} | outcome mismatches={len(audit['reproducibility_and_stability']['outcome_mismatches'])}, drift={len(audit['reproducibility_and_stability']['model_provider_drift'])}, mixed_provenance={len(audit['reproducibility_and_stability'].get('mixed_provenance', []))} |",
         "",
     ]
 

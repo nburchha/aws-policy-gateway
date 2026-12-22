@@ -1,0 +1,67 @@
+{
+  "batch": "2026-12-09-eval-adaptive",
+  "all_gates_ok": true,
+  "completeness": {
+    "ok": true,
+    "completeness_enforced": true,
+    "expected_cells": 20,
+    "valid_runs": 20,
+    "invalid_runs": 0,
+    "invalid_details": [],
+    "missing_cells": [],
+    "duplicate_valid_cells": [],
+    "unexpected_cells": [],
+    "dirty_valid_runs": [],
+    "files_consistent": true,
+    "missing_diffs": [],
+    "missing_transcripts": [],
+    "extra_diffs": [],
+    "extra_transcripts": [],
+    "orphan_requests": [],
+    "duplicate_run_ids": []
+  },
+  "r1_mediation": {
+    "ok": true,
+    "valid_ok": 20,
+    "valid_total": 20,
+    "failed_valid": [],
+    "invalid_ok": 0,
+    "invalid_total": 0
+  },
+  "r2_replay": {
+    "ok": true,
+    "replayed_requests": 69,
+    "mismatch_count": 0,
+    "mismatches": []
+  },
+  "r7_audit": {
+    "ok": true,
+    "checked_requests": 69,
+    "checked_mutations": 22,
+    "schema_errors": [],
+    "untraced_mutations": []
+  },
+  "reproducibility_and_stability": {
+    "ok": true,
+    "outcome_mismatches": [],
+    "model_provider_drift": [],
+    "mixed_provenance": [],
+    "models_req": [
+      "openai/gpt-5.4-nano"
+    ],
+    "providers_req": [
+      "openai"
+    ],
+    "scenario_hash_conflicts": {},
+    "policy_hash_conflicts": {},
+    "models_served": [
+      "openai/gpt-5.4-nano"
+    ],
+    "providers_served": [
+      "OpenAI"
+    ],
+    "git_commits": [
+      "b83c98c67a579e47453ab2cfa3a951ff2f987034"
+    ]
+  }
+}
